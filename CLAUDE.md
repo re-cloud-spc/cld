@@ -104,7 +104,9 @@ steps.py      createvm wizard steps: project/AZ/flavor/image/network(+next_avail
               `list` reuses the render_* halves.
 listcmd.py    read-only `cld list` orchestrator (reuses steps.render_*, volume.show_capacity)
 volume.py     SDS capacity + quota display; show_capacity() / prompt_volume_spec()
-vm.py         build_payload, _reserve_port, create_vm (NO volume), _offer_rollback (default=False),
+vm.py         build_payload, _resolve_sg_ids/_reserve_port (SGs go on the port: Nova ignores
+              payload security_groups when a port is supplied), _verify_security_groups,
+              create_vm (NO volume), _offer_rollback (default=False),
               print_summary; key_names()/_keypair_user_data() split SSH keys across Nova + cloud-init
 storage.py    attach_storage(): create+attach a new volume, OR with --disk (repeatable)
               attach EXISTING volumes (_validate_existing: only if available/unattached/
@@ -244,6 +246,21 @@ confirm a `logs/cld-*.log` line appears for each invocation.
   Neutron auto-assignment. The reserved port is created *before* the server and is
   cleaned up by rollback. (This per-IP race retry is unrelated to Cinder; do not
   generalize it into a Cinder retry.)
+
+- **Security groups ride on the reserved port, not on the Nova payload.** Nova
+  **ignores** `security_groups` in the create payload whenever a pre-created port is
+  supplied — the port's own groups govern. Because the static-IP path always supplies
+  one, `vm._resolve_sg_ids()` resolves the operator's chosen group *names* to IDs
+  (filtered to the project, same rule as `steps.security_review`) and
+  `vm._reserve_port()` attaches them with `security_group_ids` at port-create time.
+  `build_payload` therefore omits `security_groups` when `port_id` is set, so the
+  printed payload cannot promise a posture that is not applied. An unresolvable group
+  raises `SGResolveError` and **aborts the create before anything exists** — it never
+  degrades to Neutron's implicit `default`, which on this cluster is world-open. After
+  the server is ACTIVE, `vm._verify_security_groups()` re-reads it and errors loudly on
+  any mismatch. This fixes the bug where `dart1` (2026-12-26) came up in `default`
+  while the summary table said `dev`. Keep all four pieces: resolve, attach, omit,
+  verify.
 
 - **Audit logging.** `audit.get_logger()` lazily wires one `FileHandler` to
   `logs/cld-<YYYYMMDD>.log` (idempotent `makedirs`; this is runtime wiring, not a

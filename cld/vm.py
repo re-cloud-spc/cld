@@ -90,14 +90,93 @@ def build_payload(spec, conn=None, port_id=None):
             user_data = _keypair_user_data(conn, names[1:])
             if user_data:
                 payload["user_data"] = user_data
-    if spec["security"].get("security_groups"):
+    if spec["security"].get("security_groups") and not port_id:
+        # Only meaningful when Nova creates the port itself. With a reserved
+        # port (the normal static-IP path) Nova IGNORES this field and the
+        # port's own groups govern -- they are set in _reserve_port instead.
         payload["security_groups"] = [
             {"name": n} for n in spec["security"]["security_groups"]]
     return payload
 
 
-def _reserve_port(conn, spec):
+class SGResolveError(Exception):
+    """A security group the operator chose could not be resolved to an ID."""
+
+    def __init__(self, missing, available):
+        self.missing = missing
+        self.available = available
+        super().__init__(
+            f"security group(s) not found in this project: {', '.join(missing)}"
+            + (f" (available: {', '.join(available)})" if available else
+               " (no groups readable -- check the credential's scope)"))
+
+
+def _resolve_sg_ids(conn, spec):
+    """Resolve the spec's security-group NAMES to IDs in the current project.
+
+    This exists because a reserved port carries its own groups and Nova ignores
+    the payload's `security_groups` whenever a port is supplied. Without this,
+    the port is created bare and Neutron silently attaches the project's
+    `default` group -- which on this cluster is world-open -- while the summary
+    table still printed the operator's choice.
+
+    Returns (ids, names) in the operator's order. Raises SGResolveError rather
+    than falling back: creating a VM in an unintended group is the exposure we
+    are preventing, so this path fails closed.
+    """
+    names = list(spec["security"].get("security_groups") or [])
+    if not names:
+        return [], []
+    project_id = getattr(conn, "current_project_id", None)
+    found = {}
+    try:
+        for sg in conn.network.security_groups():
+            # Same project filter as steps.security_review: a foreign group is
+            # never usable here (there is no shared SG).
+            if project_id and getattr(sg, "project_id", None) not in (
+                    project_id, None):
+                continue
+            found.setdefault(sg.name, sg.id)
+    except Exception as e:  # noqa: BLE001
+        raise SGResolveError(names, []) from e
+    missing = [n for n in names if n not in found]
+    if missing:
+        raise SGResolveError(missing, sorted(found))
+    return [found[n] for n in names], names
+
+
+def _verify_security_groups(conn, server, want):
+    """Confirm the live server carries exactly the groups the operator chose.
+
+    Reporting a posture that was not applied is worse than failing, so this
+    re-reads the server instead of trusting the create call.
+    """
+    if not want:
+        return
+    try:
+        fresh = conn.compute.get_server(server.id)
+        got = sorted({g["name"] for g in (fresh.security_groups or [])})
+    except Exception as e:  # noqa: BLE001
+        warn(f"could not verify security groups: {e}")
+        audit.warn("server.sg.unverified", id=server.id, error=str(e))
+        return
+    if got == sorted(want):
+        out(f"[dim]security groups verified: {', '.join(got)}[/dim]")
+        return
+    err(f"security groups DO NOT match the plan: asked for "
+        f"{', '.join(sorted(want))}, server has {', '.join(got) or '(none)'}")
+    warn("Do not hand this VM over until the port's groups are corrected; "
+         "'default' is world-open on this cluster.")
+    audit.warn("server.sg.mismatch", id=server.id,
+               want=",".join(sorted(want)), got=",".join(got))
+
+
+def _reserve_port(conn, spec, sg_ids=None):
     """Reserve the next free internal IP as a dedicated port, retrying on race.
+
+    `sg_ids` are attached to the port at creation: Nova ignores the payload's
+    security_groups once a port is supplied, so this is the ONLY place the
+    operator's choice can take effect on the static-IP path.
 
     Returns the port, or None if no IP could be reserved (caller falls back to
     Neutron auto-assignment).
@@ -112,11 +191,17 @@ def _reserve_port(conn, spec):
         if not ip:
             break
         try:
+            kwargs = {}
+            if sg_ids:
+                kwargs["security_group_ids"] = list(sg_ids)
             port = conn.network.create_port(
                 network_id=net["network_id"], name=f"{spec['name']}-port",
-                fixed_ips=[{"subnet_id": net["subnet_id"], "ip_address": ip}])
+                fixed_ips=[{"subnet_id": net["subnet_id"], "ip_address": ip}],
+                **kwargs)
             out(f"[green]Reserved port:[/green] {port.id} (fixed IP {ip})")
-            audit.audit("port.reserve", id=port.id, ip=ip, name=f"{spec['name']}-port")
+            audit.audit("port.reserve", id=port.id, ip=ip,
+                        name=f"{spec['name']}-port",
+                        groups=len(sg_ids or []))
             return port
         except os_exc.SDKException as e:  # IP already allocated / race
             warn(f"IP {ip} unavailable ({e}); recomputing next free address")
@@ -127,7 +212,17 @@ def _reserve_port(conn, spec):
 
 
 def create_vm(conn, spec):
-    port = _reserve_port(conn, spec)
+    # Resolve the chosen groups BEFORE anything is created: an unknown group
+    # must abort the create, never degrade to Neutron's default.
+    try:
+        sg_ids, sg_names = _resolve_sg_ids(conn, spec)
+    except SGResolveError as e:
+        err(str(e))
+        audit.warn("server.create.aborted", name=spec["name"],
+                   reason="unresolved security groups",
+                   groups=",".join(e.missing))
+        return None
+    port = _reserve_port(conn, spec, sg_ids)
     payload = build_payload(spec, conn=conn, port_id=port.id if port else None)
     out()
     out("[bold]Creating server...[/bold]")
@@ -153,6 +248,7 @@ def create_vm(conn, spec):
                     host=landed or "?")
         if spec.get("host") and landed and landed != spec["host"]:
             warn(f"asked for host {spec['host']} but the server is on {landed}")
+        _verify_security_groups(conn, server, sg_names)
     except Exception as e:  # noqa: BLE001
         err(f"server did not become active: {e}")
         audit.warn("server.active.failed", id=server.id, error=str(e))
