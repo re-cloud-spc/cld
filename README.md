@@ -305,6 +305,11 @@ skipped, skipping is Enter only (it has no number). `q` or Ctrl-D quits.
   If you pick none, cld reads the project's own `default` group and reports its
   actual rules; a world-open `default` needs the same explicit yes (default No
   returns to the group menu).
+- The groups you choose are applied to the **reserved port** (cld reserves a dedicated
+  Neutron port for the static IP, and Nova ignores payload security groups once a port
+  is supplied). A group name that cannot be resolved in the project **aborts the create**
+  rather than falling back to Neutron's implicit `default`, and after the VM is ACTIVE
+  cld re-reads it and errors if the live groups differ from the plan.
 - **Floating IP** assignment is off by default and needs a second confirmation;
   choosing an external network warns and re-confirms.
 - Offers an **encrypted (LUKS) volume type** for the data volume when one exists.

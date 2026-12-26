@@ -476,6 +476,12 @@ def cmd_createvm(args):
         out("[yellow]--dry-run: no resources created.[/yellow]")
         out("[dim]create payload:[/dim]")
         out(str(build_payload(spec, conn=conn)))
+        if spec["network"].get("fixed_ip"):
+            # The real run reserves a port for the static IP; Nova then ignores
+            # the payload's security_groups and the port's groups apply instead.
+            out("[dim]a real run reserves a dedicated port for "
+                f"{spec['network']['fixed_ip']}; the security groups above are "
+                "applied to that port, not via Nova[/dim]")
         _planned_disks(conn, spec)
         return 0
 
